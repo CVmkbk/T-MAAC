@@ -6,6 +6,7 @@ import numpy as np
 from utilities.util import select_action
 from models.model import Model
 from critics.mlp_critic import MLPCritic
+from critics.gamarl_gat_critic import GAMARLGATCritic, GAMARLTrueCritic
 from transformer.transformer_critic_ex import TransformerCritic
 from transformer.transformer_encoder_adj import TransformerEncoder
 
@@ -64,7 +65,7 @@ class ICSTRANSMADDPG(Model):
             self.policy_dicts = nn.ModuleList([ Agent(self.args) for _ in range(self.n_) ])
 
     def construct_value_net(self):
-        # (transformer encoder / raw obs) + transformer critic
+        # (transformer encoder / raw obs) + centralized critic
         if self.args.critic_type == "transformer":
             if self.args.critic_encoder:
                 input_shape = self.args.hid_size + self.act_dim
@@ -74,6 +75,18 @@ class ICSTRANSMADDPG(Model):
                 input_shape = self.obs_dim + self.act_dim
                 output_shape = 1
                 self.value_dicts = nn.ModuleList( [ TransformerCritic(input_shape, self.args) ] )
+        elif self.args.critic_type == "gamarl_gat":
+            if self.args.critic_encoder:
+                input_shape = self.args.hid_size + self.act_dim
+            else:
+                input_shape = self.obs_dim + self.act_dim
+            self.value_dicts = nn.ModuleList([GAMARLGATCritic(input_shape, self.args)])
+        elif self.args.critic_type == "gamarl_true":
+            if self.args.critic_encoder:
+                input_shape = self.args.hid_size + self.act_dim
+            else:
+                input_shape = self.obs_dim + self.act_dim
+            self.value_dicts = nn.ModuleList([GAMARLTrueCritic(input_shape, self.args)])
         elif self.args.critic_type == "mlp":
             input_shape = ( self.obs_dim + self.act_dim ) * self.n_
             output_shape = 1
@@ -177,10 +190,14 @@ class ICSTRANSMADDPG(Model):
         if self.args.shared_params:
             agent_value = self.value_dicts[0]
             values, costs = agent_value(inputs)
-            values = values.contiguous().unsqueeze(dim=-1).repeat(1, self.n_, 1).view(batch_size, self.n_, 1)
-            if self.args.critic_type == "mlp":
-                costs = th.zeros_like(values)
-            costs = costs.contiguous().view(batch_size, self.n_, 1)
+            if self.args.critic_type == "gamarl_true":
+                values = values.contiguous().view(batch_size, self.n_, 1)
+                costs = costs.contiguous().view(batch_size, self.n_, 1)
+            else:
+                values = values.contiguous().unsqueeze(dim=-1).repeat(1, self.n_, 1).view(batch_size, self.n_, 1)
+                if self.args.critic_type == "mlp":
+                    costs = th.zeros_like(values)
+                costs = costs.contiguous().view(batch_size, self.n_, 1)
         else:
             NotImplementedError()
 

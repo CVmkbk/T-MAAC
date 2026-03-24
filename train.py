@@ -71,6 +71,34 @@ def build_parser():
         default="all",
         help="Please input the season: all, summer or winter.",
     )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        nargs="?",
+        default=None,
+        help="Optional override for the global random seed.",
+    )
+    parser.add_argument(
+        "--alg-config",
+        type=str,
+        nargs="?",
+        default=None,
+        help="Optional overlay config under args/alg_args or a YAML path.",
+    )
+    parser.add_argument(
+        "--sensitivity-tau",
+        type=float,
+        nargs="?",
+        default=None,
+        help="Optional override for GAMARL sensitivity threshold tau.",
+    )
+    parser.add_argument(
+        "--graph-samples",
+        type=int,
+        nargs="?",
+        default=None,
+        help="Optional override for the number of snapshots used to average the GAMARL sensitivity graph.",
+    )
     parser.add_argument("--wandb", action="store_true")
     return parser
 
@@ -80,6 +108,25 @@ def resolve_path(path_str):
     if not path.is_absolute():
         path = Path.cwd() / path
     return path.resolve()
+
+
+def set_global_seed(seed):
+    if seed is None:
+        return
+
+    import random
+    import numpy as np
+    import torch as th
+
+    random.seed(seed)
+    np.random.seed(seed)
+    th.manual_seed(seed)
+    if th.cuda.is_available():
+        th.cuda.manual_seed(seed)
+        th.cuda.manual_seed_all(seed)
+    if hasattr(th.backends, "cudnn"):
+        th.backends.cudnn.deterministic = True
+        th.backends.cudnn.benchmark = False
 
 
 def load_yaml(path):
@@ -98,6 +145,8 @@ def main():
 
     from models.model_registry import Model, Strategy
     from environments.var_voltage_control.voltage_control_env import VoltageControl
+    from utilities.config_utils import load_alg_config
+    from utilities.graph_utils import build_topology_fallback_agent_adj
     from utilities.util import convert, dict2str
     from utilities.trainer import PGTrainer
 
@@ -137,14 +186,23 @@ def main():
     env_config_dict["q_weight"] = argv.qweight
 
     default_config_dict = load_yaml(REPO_ROOT / "args" / "default.yaml")
+    seed = argv.seed if argv.seed is not None else default_config_dict.get("seed")
+    default_config_dict["seed"] = seed
+    env_config_dict["seed"] = seed
+    set_global_seed(seed)
 
     if argv.env == "var_voltage_control":
         env = VoltageControl(env_config_dict)
+        env.seed(seed)
         default_config_dict["continuous"] = True
     else:
         raise NotImplementedError(f"Unsupported environment: {argv.env}")
 
-    alg_config_dict = load_yaml(REPO_ROOT / "args" / "alg_args" / f"{argv.alg}.yaml")["alg_args"]
+    alg_config_dict, loaded_alg_config_paths = load_alg_config(REPO_ROOT, argv.alg, argv.alg_config)
+    if argv.sensitivity_tau is not None:
+        alg_config_dict["sensitivity_tau"] = argv.sensitivity_tau
+    if argv.graph_samples is not None:
+        alg_config_dict["critic_graph_num_samples"] = argv.graph_samples
     alg_config_dict["action_scale"] = env_config_dict["action_scale"]
     alg_config_dict["action_bias"] = env_config_dict["action_bias"]
 
@@ -172,6 +230,18 @@ def main():
     alg_config_dict["agent2region"] = env.get_agent2region()
     alg_config_dict["agent_index_in_obs"] = env.get_agent_index_in_obs()
     alg_config_dict["region_adj"] = env.get_region_adj()
+    if alg_config_dict["critic_type"] == "gamarl_true":
+        critic_graph = env.build_critic_graph(alg_config_dict)
+        alg_config_dict["critic_adj"] = critic_graph["adjacency"]
+        alg_config_dict["critic_graph_source"] = critic_graph["critic_graph_source"]
+        alg_config_dict["sensitivity_matrix"] = critic_graph["sensitivity_matrix"]
+        alg_config_dict["threshold_adjacency"] = critic_graph["threshold_adjacency"]
+        alg_config_dict["auxiliary_edge_mask"] = critic_graph["auxiliary_edge_mask"]
+        alg_config_dict["electrical_distance_matrix"] = critic_graph["electrical_distance_matrix"]
+        alg_config_dict["critic_agent_buses"] = critic_graph["agent_buses"]
+    elif alg_config_dict["critic_type"] == "gamarl_gat":
+        alg_config_dict["critic_adj"] = build_topology_fallback_agent_adj(env)
+        alg_config_dict["critic_graph_source"] = "topology_fallback"
 
     constraint_model = None
     transition_model = None
@@ -229,6 +299,7 @@ def main():
         raise RuntimeError("Please input the correct strategy, e.g. pg or q.")
 
     with open(tensorboard_dir / "log.txt", "w", encoding="utf-8") as file:
+        file.write(f"alg_config_files = {loaded_alg_config_paths}\n")
         alg_args2str = dict2str(alg_config_dict, "alg_params")
         env_args2str = dict2str(env_config_dict, "env_params")
         file.write(alg_args2str + "\n")

@@ -1,80 +1,192 @@
-# T-MAAC
+# T-MAAC Actor + True GAMARL Critic
 
-This is the official implementation of the paper Stabilizing Voltage in Power Distribution Networks via Multi-Agent Reinforcement Learning with Transformer (KDD 2022 Research Track).
+This repository keeps the original T-MAAC actor path and adds a new `gamarl_true` critic path for distributed Volt/Var control.
 
-T-MAAC is built on top of [MAPDN](https://github.com/Future-Power-Networks/MAPDN). This repository keeps the T-MAAC-specific transformer models, algorithm changes, wandb support, and transition-model-related hooks, while updating the runtime environment to match the current MAPDN dependency baseline.
+The configuration is now split into two layers:
+
+- Base config: `args/alg_args/icstransmaddpg.yaml`
+- GAMARL overlay: `args/alg_args/icstransmaddpg_gamarl_true.yaml`
+
+The base file stays as the original T-MAAC setup, and the overlay switches the critic to `gamarl_true` and adds the graph-construction parameters.
 
 ## Installation
 
-Create the conda environment from the repository root:
+Create the environment from the repository root:
 
 ```bash
 conda env create -f environment.yml
 conda activate t-maac
 ```
 
-The default `environment.yml` uses CPU PyTorch 2.9.0, matching the current MAPDN baseline. If you want GPU acceleration, install the matching CUDA build of PyTorch manually after activating the environment. For example, for CUDA 12.8:
-
-```bash
-pip install torch==2.9.0+cu128 --index-url https://download.pytorch.org/whl/cu128
-```
-
-Optional sanity checks:
+Optional checks:
 
 ```bash
 python train.py --help
 python test.py --help
 ```
 
-## Downloading the Dataset
+## Dataset
 
-We use the MAPDN voltage-control dataset.
+The code expects the MAPDN voltage-control dataset under:
 
-1. Download `voltage_control_data.zip` from [Hugging Face](https://huggingface.co/datasets/hsvgbkhgbv/Multi-Agent-Power-Distribution-Networks/resolve/main/voltage_control_data.zip).
-2. Unzip it and keep these folders:
-   - `case33_3min_final`
-   - `case141_3min_final`
-   - `case322_3min_final`
-3. Create `environments/var_voltage_control/data/` under this repository.
-4. Move the three folders into `environments/var_voltage_control/data/`.
+`environments/var_voltage_control/data/`
 
-## Minimal Run Steps
+Keep these folders:
 
-From the repository root:
+- `case33_3min_final`
+- `case141_3min_final`
+- `case322_3min_final`
+
+## What Is Implemented
+
+The actor path is still the T-MAAC implementation in:
+
+- [models/ics_trans_maddpg.py](models/ics_trans_maddpg.py)
+- [transformer/transformer_encoder_adj.py](transformer/transformer_encoder_adj.py)
+- [transformer/transformer_policy_head.py](transformer/transformer_policy_head.py)
+
+The new critic path is:
+
+- [critics/gamarl_gat_critic.py](critics/gamarl_gat_critic.py)
+- [models/ics_trans_maddpg.py](models/ics_trans_maddpg.py)
+
+The graph is built in the environment and passed into the critic through `train.py` and `test.py`:
+
+- [environments/var_voltage_control/voltage_control_env.py](environments/var_voltage_control/voltage_control_env.py)
+- [utilities/graph_utils.py](utilities/graph_utils.py)
+- [train.py](train.py)
+- [test.py](test.py)
+
+## Critic Data Flow
+
+The `gamarl_true` critic follows the GAMARL-style data path at the agent level:
+
+1. Build the joint feature for each agent:
+   `X_i = concat(obs_i, act_i)`
+2. Project joint features with a linear layer.
+3. Run GAT on the agent graph support `A`.
+4. Predict per-agent reward value and per-agent cost value with shared heads.
+
+In code, this is the `GAMARLTrueCritic` path in [critics/gamarl_gat_critic.py](critics/gamarl_gat_critic.py), and the graph support `A` comes from the Jacobian-based sensitivity graph built in the environment.
+
+## Code Structure
+
+- `models/ics_trans_maddpg.py`: actor/critic assembly, `value()`, `get_loss()`, target update
+- `critics/gamarl_gat_critic.py`: `gamarl_gat` fallback critic and `gamarl_true` critic
+- `environments/var_voltage_control/voltage_control_env.py`: Jacobian-based sensitivity graph construction
+- `utilities/graph_utils.py`: threshold graph and auxiliary-edge construction
+- `utilities/config_utils.py`: base config + overlay config loader
+- `args/alg_args/icstransmaddpg.yaml`: original T-MAAC base config
+- `args/alg_args/icstransmaddpg_gamarl_true.yaml`: GAMARL critic overlay config
+- `check_gamarl_graph.py`: graph inspection script
+- `check_gamarl_model.py`: lightweight model smoke test
+
+## How The Graph Is Built
+
+The `gamarl_true` path does not use the old shortest-path fallback graph.
+
+The graph support is built as follows:
+
+1. Run power flow with pandapower.
+2. Read the full internal Jacobian `net._ppc["internal"]["J"]`.
+3. Invert the full Jacobian and take the lower-right `Vm-Q` block.
+4. Map the block to inverter buses only and compute:
+   `S_ij = |dV_i / dQ_j|`
+5. Apply the sensitivity threshold `tau` to form the base adjacency.
+6. Compute electrical distance from line impedance magnitude in per-unit:
+   `|z| = length_km * sqrt(r^2 + x^2) / z_base`
+7. Add auxiliary edges by connecting disconnected graph components with the minimum electrical-distance edges.
+
+The final graph output includes:
+
+- `sensitivity_matrix`
+- `threshold_adjacency`
+- `auxiliary_edge_mask`
+- `adjacency`
+- `electrical_distance_matrix`
+
+## Key Configuration
+
+The original base config remains in [args/alg_args/icstransmaddpg.yaml](args/alg_args/icstransmaddpg.yaml).
+
+The GAMARL critic overlay is in [args/alg_args/icstransmaddpg_gamarl_true.yaml](args/alg_args/icstransmaddpg_gamarl_true.yaml):
+
+```yaml
+"critic_type": "gamarl_true"
+"critic_encoder": False
+"sensitivity_tau": 0.01
+"critic_graph_method": "jacobian"
+"critic_graph_num_samples": 24
+"critic_graph_q_reference": "zero"
+"critic_graph_use_cache": True
+"electrical_distance_metric": "z_pu_magnitude"
+```
+
+Useful command-line overrides:
+
+- `--sensitivity-tau`
+- `--graph-samples`
+
+## Training
+
+Example training command:
 
 ```bash
 conda activate t-maac
-python train.py --alg icstransmaddpg --alias example_0 --mode distributed --scenario case141_3min_final --qweight 0.01 --voltage-barrier-type l2 --save-path ./trial
+python train.py --alg icstransmaddpg --alg-config icstransmaddpg_gamarl_true --alias gamarl_true_v1 --mode distributed --scenario case33_3min_final --qweight 0.1 --voltage-barrier-type l2 --sensitivity-tau 0.01 --graph-samples 24 --save-path ./trial
 ```
 
-After training, test the saved checkpoint:
+For `case141_3min_final`, use `--qweight 0.01`.
+
+## Testing
+
+Example test command for a saved checkpoint:
 
 ```bash
-python test.py --save-path ./trial/model_save --alg icstransmaddpg --alias example_0 --mode distributed --scenario case141_3min_final --qweight 0.01 --voltage-barrier-type l2 --test-mode test_data
+conda activate t-maac
+python test.py --save-path ./trial/model_save --alg icstransmaddpg --alg-config icstransmaddpg_gamarl_true --alias gamarl_true_v1 --mode distributed --scenario case33_3min_final --qweight 0.1 --voltage-barrier-type l2 --sensitivity-tau 0.01 --graph-samples 24 --test-mode test_data
 ```
 
-For `case322_3min_final`, we recommend `--qweight 0.1`.
+`test.py` loads:
 
-## Main Arguments
+`<save-path>/<env>-<scenario>-<mode>-<alg>-<voltage-barrier-type>-<alias>/model.pt`
 
-- `--alg`: MARL algorithm, e.g. `maddpg`, `matd3`, `icstransmaddpg`, `icstransmatd3`.
-- `--alias`: Alias used to distinguish experiments.
-- `--mode`: Environment mode, e.g. `distributed`, `decentralised`, `centralised`.
-- `--scenario`: Scenario name, e.g. `case141_3min_final`, `case322_3min_final`.
-- `--qweight`: Weight of reactive power penalty. We recommend `0.01` for case141 and `0.1` for case322.
-- `--voltage-barrier-type`: Voltage barrier function, e.g. `l1`, `l2`, `bowl`.
-- `--save-path`: Root directory for saved models and tensorboard logs.
-- `--season`: Training season subset, e.g. `all`, `summer`, `winter`.
-- `--wandb`: Enable wandb logging if wandb is installed and configured.
+## Graph Check
 
-Testing only:
+Inspect the constructed GAMARL graph without starting training:
 
-- `--test-mode`: `single`, `batch`, or `test_data`.
-- `--test-day`: The day used by `single` mode.
-- `--render`: Enable environment rendering.
+```bash
+conda activate t-maac
+python check_gamarl_graph.py --alg icstransmaddpg --alg-config icstransmaddpg_gamarl_true --scenario case33_3min_final --mode distributed --tau 0.01 --graph-samples 24
+```
+
+This prints:
+
+- agent buses
+- sensitivity matrix
+- threshold adjacency
+- auxiliary edge mask
+- final adjacency
+- electrical distance matrix
+
+To save the graph snapshot:
+
+```bash
+python check_gamarl_graph.py --alg icstransmaddpg --alg-config icstransmaddpg_gamarl_true --scenario case33_3min_final --mode distributed --tau 0.01 --graph-samples 24 --save-path ./graph_case33_tau001.npz
+```
+
+## Model Smoke Test
+
+Run a lightweight forward/loss check for `gamarl_true` without the environment:
+
+```bash
+conda activate t-maac
+python check_gamarl_model.py
+```
 
 ## Notes
 
-- Run `train.py` and `test.py` from the repository root so relative dataset paths match the README examples.
-- The repository keeps T-MAAC-specific transformer logic and does not revert those parts back to upstream MAPDN.
-- The `transition.model` hook is still preserved in the training entrypoint, but it is loaded only when the optional transition model is actually available.
+- `gamarl_true` is the main path for the true GAMARL critic.
+- `gamarl_gat` is still present as the older fallback/debug critic path.
+- The actor path is intentionally unchanged.
+- Run commands from the repository root so relative paths resolve correctly.

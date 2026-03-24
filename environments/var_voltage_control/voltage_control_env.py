@@ -7,10 +7,12 @@ from pandapower.convert_format import convert_format
 import pandas as pd
 import copy
 import os
-import pickle
+import math
 from collections import namedtuple
+import networkx as nx
 from .pf_res_plot import pf_res_plotly
 from .voltage_barrier.voltage_barrier_backend import VoltageBarrier
+from utilities.graph_utils import build_sensitivity_graph
 
 from datetime import datetime
 import pandapower.topology as top
@@ -23,6 +25,14 @@ class ActionSpace(object):
     def __init__(self, low, high):
         self.low = low
         self.high = high
+        self.np_random = np.random.RandomState()
+
+    def seed(self, seed=None):
+        if seed is None:
+            self.np_random = np.random.RandomState()
+        else:
+            self.np_random = np.random.RandomState(int(seed))
+        return seed
 
 
 class VoltageControl(MultiAgentEnv):
@@ -90,6 +100,9 @@ class VoltageControl(MultiAgentEnv):
 
         # define action space and observation space
         self.action_space = ActionSpace(low=-self.args.action_scale+self.args.action_bias, high=self.args.action_scale+self.args.action_bias)
+        self._seed = None
+        self.np_random = np.random.RandomState()
+        self.seed(getattr(self.args, "seed", None))
         self.history = getattr(args, "history", 1)
         self.state_space = getattr(args, "state_space", ["pv", "demand", "reactive", "vm_pu", "va_degree"])
         if self.args.mode == "distributed":
@@ -116,6 +129,18 @@ class VoltageControl(MultiAgentEnv):
         # initialise voltage barrier function
         self.voltage_barrier = VoltageBarrier(self.voltage_loss_type)
         self._rendering_initialized = False
+        self._critic_graph_cache = None
+        self._critic_graph_signature = None
+
+    def seed(self, seed=None):
+        self._seed = None if seed is None else int(seed)
+        if self._seed is None:
+            self.np_random = np.random.RandomState()
+        else:
+            self.np_random = np.random.RandomState(self._seed)
+        if hasattr(self, "action_space") and self.action_space is not None:
+            self.action_space.seed(self._seed)
+        return self._seed
 
 
 
@@ -411,7 +436,11 @@ class VoltageControl(MultiAgentEnv):
     def get_action(self):
         """return the action according to a uniform distribution over [action_lower, action_upper)
         """
-        rand_action = np.random.uniform(low=self.action_space.low, high=self.action_space.high, size=self.powergrid.sgen["q_mvar"].values.shape)
+        rand_action = self.np_random.uniform(
+            low=self.action_space.low,
+            high=self.action_space.high,
+            size=self.powergrid.sgen["q_mvar"].values.shape,
+        )
         # rand_action = np.zeros(self.powergrid.sgen["q_mvar"].values.shape)
         return rand_action
 
@@ -467,12 +496,12 @@ class VoltageControl(MultiAgentEnv):
     def _select_start_hour(self):
         """select start hour for an episode
         """
-        return np.random.choice(24)
+        return self.np_random.choice(24)
 
     def _select_start_interval(self):
         """select start interval for an episode
         """
-        return np.random.choice( 60 // self.time_delta )
+        return self.np_random.choice(60 // self.time_delta)
 
     def _select_start_day(self):
         """select start day (date) for an episode
@@ -481,27 +510,27 @@ class VoltageControl(MultiAgentEnv):
         pv_days = (pv_data.index[-1] - pv_data.index[0]).days
         self.time_delta = (pv_data.index[1] - pv_data.index[0]).seconds // 60
         episode_days = ( self.episode_limit // (24 * (60 // self.time_delta) ) ) + 1  # margin
-        return np.random.choice(pv_days - episode_days)
+        return self.np_random.choice(pv_days - episode_days)
 
     def _select_summer_start_day(self):
         pv_data = self.pv_data
         self.time_delta = (pv_data.index[1] - pv_data.index[0]).seconds // 60
-        year = np.random.randint(2012,2015)
-        month = np.random.randint(5,9)
-        day = np.random.randint(1,31)
+        year = self.np_random.randint(2012, 2015)
+        month = self.np_random.randint(5, 9)
+        day = self.np_random.randint(1, 31)
         idx = (datetime(year,month,day) - datetime(2012,1,1)).days
         return idx
 
     def _select_winter_start_day(self):
         pv_data = self.pv_data
         self.time_delta = (pv_data.index[1] - pv_data.index[0]).seconds // 60
-        year = np.random.randint(2012,2015)
-        month = np.random.randint(10,14) % 12 + 1
+        year = self.np_random.randint(2012, 2015)
+        month = self.np_random.randint(10, 14) % 12 + 1
         max_day = {11: 30,
                    12: 30 if year==2014 else 31,
                    1: 31,
                    2: 29 if year==2012 else 28}
-        day = np.random.randint(1,max_day[month] + 1)
+        day = self.np_random.randint(1, max_day[month] + 1)
         idx = (datetime(year,month,day) - datetime(2012,1,1)).days
         return idx
 
@@ -512,11 +541,9 @@ class VoltageControl(MultiAgentEnv):
         try:
             base_net = pp.from_pickle(network_path)
         except KeyError as exc:
-            # Older pandapower pickle files can miss the `sgen.type` column.
-            # Newer pandapower derives `sgen.current_source` from that column
-            # during convert_format(), which breaks loading case322 on recent
-            # dependency stacks.
-            if exc.args != ('type',):
+            # Older case322 pandapower pickle files miss the `sgen.type`
+            # column required by newer pandapower convert_format().
+            if exc.args != ("type",):
                 raise
             base_net = pp.from_pickle(network_path, convert=False)
             base_net = self._patch_legacy_pandapower_net(base_net)
@@ -628,17 +655,17 @@ class VoltageControl(MultiAgentEnv):
 
         # add uncertainty to pv data with unit truncated gaussian (only positive accepted)
         if add_noise:
-            pv += self.pv_std * np.abs(np.random.randn(*pv.shape))
+            pv += self.pv_std * np.abs(self.np_random.randn(*pv.shape))
         active_demand = copy.copy(self._get_active_demand_history()[0, :])
 
         # add uncertainty to active power of demand data with unit truncated gaussian (only positive accepted)
         if add_noise:
-            active_demand += self.active_demand_std * np.abs(np.random.randn(*active_demand.shape))
+            active_demand += self.active_demand_std * np.abs(self.np_random.randn(*active_demand.shape))
         reactive_demand = copy.copy(self._get_reactive_demand_history()[0, :])
 
         # add uncertainty to reactive power of demand data with unit truncated gaussian (only positive accepted)
         if add_noise:
-            reactive_demand += self.reactive_demand_std * np.abs(np.random.randn(*reactive_demand.shape))
+            reactive_demand += self.reactive_demand_std * np.abs(self.np_random.randn(*reactive_demand.shape))
 
         # update the record in the pandapower
         self.powergrid.sgen["p_mw"] = pv
@@ -885,3 +912,126 @@ class VoltageControl(MultiAgentEnv):
 
     def get_region_adj(self):
         return self.adj
+
+    def _get_agent_buses(self):
+        return self.base_powergrid.sgen["bus"].sort_index().to_numpy(copy=True)
+
+    def _apply_snapshot_to_powergrid(self, powergrid, snapshot_index, reactive_reference="zero"):
+        powergrid.sgen["p_mw"] = self.pv_data.iloc[snapshot_index].to_numpy(copy=True)
+        powergrid.load["p_mw"] = self.active_demand_data.iloc[snapshot_index].to_numpy(copy=True)
+        powergrid.load["q_mvar"] = self.reactive_demand_data.iloc[snapshot_index].to_numpy(copy=True)
+        if reactive_reference == "zero":
+            powergrid.sgen["q_mvar"] = np.zeros(len(powergrid.sgen), dtype=np.float32)
+        elif reactive_reference == "base":
+            powergrid.sgen["q_mvar"] = self.base_powergrid.sgen["q_mvar"].to_numpy(copy=True)
+        else:
+            raise ValueError(f"Unsupported reactive_reference: {reactive_reference}")
+
+    def _compute_agent_sensitivity_matrix(self, powergrid):
+        try:
+            pp.runpp(powergrid)
+        except ppException as exc:
+            raise RuntimeError("Power flow failed while building GAMARL sensitivity graph.") from exc
+
+        internal = powergrid._ppc["internal"]
+        jacobian = internal["J"]
+        jacobian = jacobian.toarray() if hasattr(jacobian, "toarray") else np.asarray(jacobian)
+        pq_buses = np.asarray(internal["pq"], dtype=np.int64)
+        pv_buses = np.asarray(internal["pv"], dtype=np.int64)
+        theta_dim = len(pq_buses) + len(pv_buses)
+        jacobian_inv = np.linalg.inv(jacobian)
+        vm_q_sensitivity = jacobian_inv[theta_dim:, theta_dim:]
+
+        bus_lookup = powergrid._pd2ppc_lookups["bus"]
+        agent_buses = self._get_agent_buses()
+        agent_ppc_buses = np.asarray(bus_lookup[agent_buses], dtype=np.int64)
+        agent_positions = [int(np.where(pq_buses == bus)[0][0]) for bus in agent_ppc_buses]
+        sensitivity = np.abs(vm_q_sensitivity[np.ix_(agent_positions, agent_positions)])
+        return sensitivity.astype(np.float32)
+
+    def _build_agent_electrical_distance_matrix(self, distance_metric="z_pu_magnitude"):
+        graph = nx.Graph()
+        base_mva = float(self.base_powergrid.sn_mva)
+        for bus_idx in self.base_powergrid.bus.index.to_numpy(copy=True):
+            graph.add_node(int(bus_idx))
+
+        for _, line in self.base_powergrid.line.iterrows():
+            from_bus = int(line["from_bus"])
+            to_bus = int(line["to_bus"])
+            length_km = float(line["length_km"])
+            resistance = float(line["r_ohm_per_km"])
+            reactance = float(line["x_ohm_per_km"])
+            impedance_ohm = length_km * math.hypot(resistance, reactance)
+            if distance_metric == "z_ohm_magnitude":
+                weight = impedance_ohm
+            elif distance_metric == "z_pu_magnitude":
+                vn_kv = float(self.base_powergrid.bus.loc[from_bus, "vn_kv"])
+                z_base = (vn_kv ** 2) / base_mva
+                weight = impedance_ohm / z_base
+            else:
+                raise ValueError(f"Unsupported distance_metric: {distance_metric}")
+            graph.add_edge(from_bus, to_bus, weight=weight)
+
+        agent_buses = self._get_agent_buses()
+        num_agents = len(agent_buses)
+        electrical_distance = np.zeros((num_agents, num_agents), dtype=np.float32)
+        for i, src_bus in enumerate(agent_buses):
+            for j, dst_bus in enumerate(agent_buses):
+                if i == j:
+                    continue
+                electrical_distance[i, j] = nx.shortest_path_length(
+                    graph, source=int(src_bus), target=int(dst_bus), weight="weight"
+                )
+        return electrical_distance
+
+    def build_critic_graph(self, config, recompute=False):
+        if isinstance(config, dict):
+            config = convert(config)
+
+        tau = float(getattr(config, "sensitivity_tau", 0.01))
+        num_samples = int(getattr(config, "critic_graph_num_samples", 1))
+        graph_method = getattr(config, "critic_graph_method", "jacobian")
+        reactive_reference = getattr(config, "critic_graph_q_reference", "zero")
+        distance_metric = getattr(config, "electrical_distance_metric", "z_pu_magnitude")
+        use_cache = bool(getattr(config, "critic_graph_use_cache", True))
+        signature = (tau, num_samples, graph_method, reactive_reference, distance_metric)
+        if use_cache and (not recompute) and self._critic_graph_cache is not None and signature == self._critic_graph_signature:
+            return self._critic_graph_cache
+
+        if graph_method != "jacobian":
+            raise ValueError(f"Unsupported critic_graph_method: {graph_method}")
+
+        sensitivities = []
+        if num_samples <= 1:
+            powergrid = copy.deepcopy(self.base_powergrid)
+            sensitivities.append(self._compute_agent_sensitivity_matrix(powergrid))
+        else:
+            sample_indices = np.linspace(0, len(self.pv_data) - 1, num_samples, dtype=np.int64)
+            for snapshot_index in sample_indices:
+                powergrid = copy.deepcopy(self.base_powergrid)
+                self._apply_snapshot_to_powergrid(powergrid, int(snapshot_index), reactive_reference=reactive_reference)
+                try:
+                    sensitivities.append(self._compute_agent_sensitivity_matrix(powergrid))
+                except RuntimeError:
+                    continue
+        if not sensitivities:
+            raise RuntimeError("Failed to build GAMARL sensitivity graph from any valid power-flow snapshot.")
+
+        sensitivity_matrix = np.mean(np.stack(sensitivities, axis=0), axis=0).astype(np.float32)
+        electrical_distance = self._build_agent_electrical_distance_matrix(distance_metric=distance_metric)
+        graph = build_sensitivity_graph(sensitivity_matrix, electrical_distance, tau)
+        graph.update(
+            {
+                "sensitivity_matrix": sensitivity_matrix,
+                "electrical_distance_matrix": electrical_distance.astype(np.float32),
+                "agent_buses": self._get_agent_buses().astype(np.int64),
+                "sensitivity_tau": tau,
+                "critic_graph_source": "jacobian_sensitivity_topology",
+                "critic_graph_method": graph_method,
+                "critic_graph_num_samples": num_samples,
+                "electrical_distance_metric": distance_metric,
+            }
+        )
+        self._critic_graph_cache = graph
+        self._critic_graph_signature = signature
+        return graph

@@ -6,6 +6,7 @@
 "gumbel_softmax": False
 "epsilon_softmax": True
 "softmax_eps": 0.1
+"seed": 1
 "episodic": False
 "cuda": True
 "grad_clip_eps": 1.0 # activated when grad_clip=True

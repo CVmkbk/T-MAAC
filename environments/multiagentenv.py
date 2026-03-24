@@ -52,7 +52,7 @@ class MultiAgentEnv(object):
     def close(self):
         pass
 
-    def seed(self):
+    def seed(self, seed=None):
         raise NotImplementedError
 
     def save_replay(self):

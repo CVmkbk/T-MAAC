@@ -1,0 +1,10 @@
+alg: "icstransmaddpg"
+
+alg_args:
+    "critic_type": "gamarl_true"
+    "sensitivity_tau": 0.01
+    "critic_graph_method": "jacobian"
+    "critic_graph_num_samples": 24
+    "critic_graph_q_reference": "zero"
+    "critic_graph_use_cache": True
+    "electrical_distance_metric": "z_pu_magnitude"

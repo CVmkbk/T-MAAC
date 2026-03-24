@@ -84,6 +84,27 @@ def build_parser():
         action="store_true",
         help="Activate the rendering of the environment.",
     )
+    parser.add_argument(
+        "--alg-config",
+        type=str,
+        nargs="?",
+        default=None,
+        help="Optional overlay config under args/alg_args or a YAML path.",
+    )
+    parser.add_argument(
+        "--sensitivity-tau",
+        type=float,
+        nargs="?",
+        default=None,
+        help="Optional override for GAMARL sensitivity threshold tau.",
+    )
+    parser.add_argument(
+        "--graph-samples",
+        type=int,
+        nargs="?",
+        default=None,
+        help="Optional override for the number of snapshots used to average the GAMARL sensitivity graph.",
+    )
     return parser
 
 
@@ -131,6 +152,8 @@ def main():
 
     from models.model_registry import Model, Strategy
     from environments.var_voltage_control.voltage_control_env import VoltageControl
+    from utilities.config_utils import load_alg_config
+    from utilities.graph_utils import build_topology_fallback_agent_adj
     from utilities.util import convert
     from utilities.tester import PGTester
 
@@ -171,7 +194,11 @@ def main():
     default_config_dict = load_yaml(REPO_ROOT / "args" / "default.yaml")
     default_config_dict["max_steps"] = 480
 
-    alg_config_dict = load_yaml(REPO_ROOT / "args" / "alg_args" / f"{argv.alg}.yaml")["alg_args"]
+    alg_config_dict, _ = load_alg_config(REPO_ROOT, argv.alg, argv.alg_config)
+    if argv.sensitivity_tau is not None:
+        alg_config_dict["sensitivity_tau"] = argv.sensitivity_tau
+    if argv.graph_samples is not None:
+        alg_config_dict["critic_graph_num_samples"] = argv.graph_samples
     alg_config_dict["action_scale"] = env_config_dict["action_scale"]
     alg_config_dict["action_bias"] = env_config_dict["action_bias"]
 
@@ -201,6 +228,18 @@ def main():
     alg_config_dict["agent2region"] = env.get_agent2region()
     alg_config_dict["agent_index_in_obs"] = env.get_agent_index_in_obs()
     alg_config_dict["region_adj"] = env.get_region_adj()
+    if alg_config_dict["critic_type"] == "gamarl_true":
+        critic_graph = env.build_critic_graph(alg_config_dict)
+        alg_config_dict["critic_adj"] = critic_graph["adjacency"]
+        alg_config_dict["critic_graph_source"] = critic_graph["critic_graph_source"]
+        alg_config_dict["sensitivity_matrix"] = critic_graph["sensitivity_matrix"]
+        alg_config_dict["threshold_adjacency"] = critic_graph["threshold_adjacency"]
+        alg_config_dict["auxiliary_edge_mask"] = critic_graph["auxiliary_edge_mask"]
+        alg_config_dict["electrical_distance_matrix"] = critic_graph["electrical_distance_matrix"]
+        alg_config_dict["critic_agent_buses"] = critic_graph["agent_buses"]
+    elif alg_config_dict["critic_type"] == "gamarl_gat":
+        alg_config_dict["critic_adj"] = build_topology_fallback_agent_adj(env)
+        alg_config_dict["critic_graph_source"] = "topology_fallback"
 
     if argv.date_emb:
         alg_config_dict["agent_type"] = "rnn_with_date"
