@@ -35,10 +35,10 @@ class PGTrainer(object):
         if self.args.replay:
             if not self.episodic:
                 self.replay_buffer = TransReplayBuffer(
-                    int(self.args.replay_buffer_size))
+                    int(self.args.replay_buffer_size), seed=getattr(self.args, "seed", None))
             else:
                 self.replay_buffer = EpisodeReplayBuffer(
-                    int(self.args.replay_buffer_size))
+                    int(self.args.replay_buffer_size), seed=getattr(self.args, "seed", None))
         self.env = env
         # policy optim
         params = []
@@ -203,6 +203,8 @@ class PGTrainer(object):
         # np.array(policy_grad_norms).mean()
         stat['mean_train_auxiliary_grad_norm'] = auxiliary_grad_norms.item()
         stat['mean_train_auxiliary_loss'] = auxiliary_loss.clone().mean().item()
+        if hasattr(self.behaviour_net, "auxiliary_loss_stat"):
+            stat.update(self.behaviour_net.auxiliary_loss_stat)
 
     def run(self, stat, episode):
         # self.behaviour_net.train()

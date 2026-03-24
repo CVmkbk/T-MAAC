@@ -135,6 +135,8 @@ def main():
     from utilities.tester import PGTester
 
     env_config_dict = load_yaml(REPO_ROOT / "args" / "env_args" / f"{argv.env}.yaml")["env_args"]
+    default_config_dict = load_yaml(REPO_ROOT / "args" / "default.yaml")
+    alg_config_dict = load_yaml(REPO_ROOT / "args" / "alg_args" / f"{argv.alg}.yaml")["alg_args"]
     data_path = Path(env_config_dict["data_path"])
     if not data_path.is_absolute():
         data_path = (REPO_ROOT / data_path).resolve()
@@ -164,14 +166,22 @@ def main():
     env_config_dict["voltage_barrier_type"] = argv.voltage_barrier_type
     env_config_dict["q_weight"] = argv.qweight
     env_config_dict["episode_limit"] = 480
+    env_config_dict["reward_type"] = alg_config_dict.get("reward_type", env_config_dict.get("reward_type", "tmaac"))
+    for key in [
+        "eg_reward_alpha",
+        "eg_reward_beta",
+        "eg_reward_c",
+        "eg_reward_d",
+        "eg_reward_sigma",
+        "sensitivity_delta",
+    ]:
+        if key in alg_config_dict:
+            env_config_dict[key] = alg_config_dict[key]
 
     if argv.date_emb:
         env_config_dict["state_space"].append("date")
 
-    default_config_dict = load_yaml(REPO_ROOT / "args" / "default.yaml")
     default_config_dict["max_steps"] = 480
-
-    alg_config_dict = load_yaml(REPO_ROOT / "args" / "alg_args" / f"{argv.alg}.yaml")["alg_args"]
     alg_config_dict["action_scale"] = env_config_dict["action_scale"]
     alg_config_dict["action_bias"] = env_config_dict["action_bias"]
 
@@ -189,24 +199,30 @@ def main():
     alg_config_dict["cuda"] = bool(alg_config_dict.get("cuda", False) and torch.cuda.is_available())
 
     env = VoltageControl(env_config_dict)
-
-    alg_config_dict["agent_num"] = env.get_num_of_agents()
-    alg_config_dict["obs_size"] = env.get_obs_size()
-    alg_config_dict["obs_bus_dim"] = env.get_obs_dim()
-    alg_config_dict["obs_bus_num"] = env.get_obs_bus_num()
-    alg_config_dict["action_dim"] = env.get_total_actions()
-    alg_config_dict["bus_num"] = env.get_num_of_buses()
-    alg_config_dict["region_num"] = env.get_num_of_regions()
-    alg_config_dict["constraint_mask"] = env.get_constraint_mask()
-    alg_config_dict["agent2region"] = env.get_agent2region()
-    alg_config_dict["agent_index_in_obs"] = env.get_agent_index_in_obs()
-    alg_config_dict["region_adj"] = env.get_region_adj()
+    runtime_config_dict = dict(alg_config_dict)
+    runtime_config_dict["agent_num"] = env.get_num_of_agents()
+    runtime_config_dict["obs_size"] = env.get_obs_size()
+    runtime_config_dict["obs_bus_dim"] = env.get_obs_dim()
+    runtime_config_dict["obs_bus_num"] = env.get_obs_bus_num()
+    runtime_config_dict["action_dim"] = env.get_total_actions()
+    runtime_config_dict["bus_num"] = env.get_num_of_buses()
+    runtime_config_dict["region_num"] = env.get_num_of_regions()
+    runtime_config_dict["constraint_mask"] = env.get_constraint_mask()
+    runtime_config_dict["agent2region"] = env.get_agent2region()
+    runtime_config_dict["agent_index_in_obs"] = env.get_agent_index_in_obs()
+    runtime_config_dict["region_adj"] = env.get_region_adj()
+    runtime_config_dict["agent_sens_adj"] = env.get_agent_sens_adj()
+    runtime_config_dict["local_bus_sens"] = env.get_local_bus_sens()
+    runtime_config_dict["agent_topology_adj"] = env.get_agent_topology_adj()
+    runtime_config_dict["auxiliary_edges"] = env.get_auxiliary_agent_edges()
+    runtime_config_dict["v_upper"] = env_config_dict["v_upper"]
+    runtime_config_dict["v_lower"] = env_config_dict["v_lower"]
 
     if argv.date_emb:
-        alg_config_dict["agent_type"] = "rnn_with_date"
-        alg_config_dict["use_date"] = True
+        runtime_config_dict["agent_type"] = "rnn_with_date"
+        runtime_config_dict["use_date"] = True
 
-    args = convert(alg_config_dict)
+    args = convert(runtime_config_dict)
 
     save_root = resolve_path(argv.save_path)
     load_path = save_root / log_name / "model.pt"
@@ -224,7 +240,12 @@ def main():
     checkpoint = torch.load(load_path, map_location=device)
     behaviour_net.load_state_dict(checkpoint["model_state_dict"])
 
-    print(f"{args}\n")
+    printable_config = {
+        key: value
+        for key, value in runtime_config_dict.items()
+        if key not in {"agent_sens_adj", "local_bus_sens", "agent_topology_adj", "auxiliary_edges"}
+    }
+    print(f"{convert(printable_config)}\n")
     # test_one_step(behaviour_net, env)
     if strategy == "pg":
         test = PGTester(args, behaviour_net, env, argv.render)

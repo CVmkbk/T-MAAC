@@ -2,9 +2,10 @@ import numpy as np
 
 
 class TransReplayBuffer(object):
-    def __init__(self, size):
+    def __init__(self, size, seed=None):
         self.size = size
         self.buffer = []
+        self.rng = np.random.RandomState(seed) if seed is not None else np.random.RandomState()
 
     def get_single(self, index):
         return self.buffer[index]
@@ -17,7 +18,7 @@ class TransReplayBuffer(object):
 
     def get_truncated_episodes_batch(self, batch_size):
         sample_range = len(self.buffer) - batch_size + 1
-        start_indice = np.random.choice(sample_range, 1, replace=False)[0]
+        start_indice = self.rng.choice(sample_range, 1, replace=False)[0]
         batch_buffer = [self.buffer[i+start_indice] for i in range(batch_size)]
         return batch_buffer
 
@@ -32,9 +33,10 @@ class TransReplayBuffer(object):
 
 
 class EpisodeReplayBuffer(object):
-    def __init__(self, size):
+    def __init__(self, size, seed=None):
         self.size = size
         self.buffer = []
+        self.rng = np.random.RandomState(seed) if seed is not None else np.random.RandomState()
 
     def get_single(self, index):
         return self.buffer[index]
@@ -44,7 +46,7 @@ class EpisodeReplayBuffer(object):
 
     def get_batch(self, batch_size):
         length = len(self.buffer)
-        indices = np.random.choice(length, batch_size, replace=False)
+        indices = self.rng.choice(length, batch_size, replace=False)
         batch_buffer = []
         for i in indices:
             batch_buffer.extend(self.buffer[i])

@@ -6,6 +6,7 @@
 "gumbel_softmax": False
 "epsilon_softmax": True
 "softmax_eps": 0.1
+"seed": null
 "episodic": False
 "cuda": True
 "grad_clip_eps": 1.0 # activated when grad_clip=True
@@ -59,4 +60,20 @@
 "encoder": False
 # "split_constraint": False
 "auxiliary": False
+"tau": 0.0
+"lambda_topo": 0.0
+"lambda_sens": 0.0
+"use_physics_graph": False
+"use_sens_bias": False
+"use_physics_aux": False
+"ensure_physics_graph_connectivity": True
+"reward_type": "tmaac"
+"auxiliary_main_weight": 1.0
+"auxiliary_physics_weight": 0.2
+"eg_reward_alpha": 1.0
+"eg_reward_beta": 15.0
+"eg_reward_c": 1.0
+"eg_reward_d": 1.0
+"eg_reward_sigma": 0.02
+"sensitivity_delta": 1.0e-3
 # "test_season": "all" # "all" "June"

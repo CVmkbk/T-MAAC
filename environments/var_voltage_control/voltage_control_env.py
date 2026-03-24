@@ -7,7 +7,6 @@ from pandapower.convert_format import convert_format
 import pandas as pd
 import copy
 import os
-import pickle
 from collections import namedtuple
 from .pf_res_plot import pf_res_plotly
 from .voltage_barrier.voltage_barrier_backend import VoltageBarrier
@@ -23,6 +22,11 @@ class ActionSpace(object):
     def __init__(self, low, high):
         self.low = low
         self.high = high
+        self.seed_value = None
+
+    def seed(self, seed=None):
+        self.seed_value = seed
+        return [seed]
 
 
 class VoltageControl(MultiAgentEnv):
@@ -70,6 +74,13 @@ class VoltageControl(MultiAgentEnv):
         self.total_voltage_weight = getattr(args, "total_voltage_weight", None)
         self.dv_dq_weight = getattr(args, "dq_dv_weight", None)
         self.independ_reward = getattr(args, "independ_reward", False)
+        self.reward_type = getattr(args, "reward_type", "tmaac")
+        self.eg_reward_alpha = getattr(args, "eg_reward_alpha", 1.0)
+        self.eg_reward_beta = getattr(args, "eg_reward_beta", 15.0)
+        self.eg_reward_c = getattr(args, "eg_reward_c", 1.0)
+        self.eg_reward_d = getattr(args, "eg_reward_d", 1.0)
+        self.eg_reward_sigma = getattr(args, "eg_reward_sigma", 0.02)
+        self.sensitivity_delta = getattr(args, "sensitivity_delta", 1.0e-3)
 
         # define constraints and uncertainty
         self.v_upper = getattr(args, "v_upper", 1.05)
@@ -90,6 +101,9 @@ class VoltageControl(MultiAgentEnv):
 
         # define action space and observation space
         self.action_space = ActionSpace(low=-self.args.action_scale+self.args.action_bias, high=self.args.action_scale+self.args.action_bias)
+        self.np_random = np.random.RandomState()
+        self.seed_value = None
+        self.seed(getattr(args, "seed", None))
         self.history = getattr(args, "history", 1)
         self.state_space = getattr(args, "state_space", ["pv", "demand", "reactive", "vm_pu", "va_degree"])
         if self.args.mode == "distributed":
@@ -107,6 +121,7 @@ class VoltageControl(MultiAgentEnv):
         self._cal_mask()
         agents_obs, state = self.reset()
         self._cal_adj_matrix()
+        self._build_physics_priors()
 
         self.obs_size = agents_obs[0].shape[0]
         self.state_size = state.shape[0]
@@ -411,7 +426,7 @@ class VoltageControl(MultiAgentEnv):
     def get_action(self):
         """return the action according to a uniform distribution over [action_lower, action_upper)
         """
-        rand_action = np.random.uniform(low=self.action_space.low, high=self.action_space.high, size=self.powergrid.sgen["q_mvar"].values.shape)
+        rand_action = self.np_random.uniform(low=self.action_space.low, high=self.action_space.high, size=self.powergrid.sgen["q_mvar"].values.shape)
         # rand_action = np.zeros(self.powergrid.sgen["q_mvar"].values.shape)
         return rand_action
 
@@ -452,6 +467,18 @@ class VoltageControl(MultiAgentEnv):
     def get_num_of_regions(self):
         return len(self.region)
 
+    def get_agent_sens_adj(self):
+        return getattr(self, "agent_sens_adj", None)
+
+    def get_local_bus_sens(self):
+        return getattr(self, "local_bus_sens", None)
+
+    def get_agent_topology_adj(self):
+        return getattr(self, "agent_topology_adj", None)
+
+    def get_auxiliary_agent_edges(self):
+        return getattr(self, "auxiliary_agent_edges", None)
+
     def _get_voltage(self):
         return self.powergrid.res_bus["vm_pu"].sort_index().to_numpy(copy=True)
 
@@ -467,12 +494,12 @@ class VoltageControl(MultiAgentEnv):
     def _select_start_hour(self):
         """select start hour for an episode
         """
-        return np.random.choice(24)
+        return self.np_random.choice(24)
 
     def _select_start_interval(self):
         """select start interval for an episode
         """
-        return np.random.choice( 60 // self.time_delta )
+        return self.np_random.choice( 60 // self.time_delta )
 
     def _select_start_day(self):
         """select start day (date) for an episode
@@ -481,27 +508,27 @@ class VoltageControl(MultiAgentEnv):
         pv_days = (pv_data.index[-1] - pv_data.index[0]).days
         self.time_delta = (pv_data.index[1] - pv_data.index[0]).seconds // 60
         episode_days = ( self.episode_limit // (24 * (60 // self.time_delta) ) ) + 1  # margin
-        return np.random.choice(pv_days - episode_days)
+        return self.np_random.choice(pv_days - episode_days)
 
     def _select_summer_start_day(self):
         pv_data = self.pv_data
         self.time_delta = (pv_data.index[1] - pv_data.index[0]).seconds // 60
-        year = np.random.randint(2012,2015)
-        month = np.random.randint(5,9)
-        day = np.random.randint(1,31)
+        year = self.np_random.randint(2012,2015)
+        month = self.np_random.randint(5,9)
+        day = self.np_random.randint(1,31)
         idx = (datetime(year,month,day) - datetime(2012,1,1)).days
         return idx
 
     def _select_winter_start_day(self):
         pv_data = self.pv_data
         self.time_delta = (pv_data.index[1] - pv_data.index[0]).seconds // 60
-        year = np.random.randint(2012,2015)
-        month = np.random.randint(10,14) % 12 + 1
+        year = self.np_random.randint(2012,2015)
+        month = self.np_random.randint(10,14) % 12 + 1
         max_day = {11: 30,
                    12: 30 if year==2014 else 31,
                    1: 31,
                    2: 29 if year==2012 else 28}
-        day = np.random.randint(1,max_day[month] + 1)
+        day = self.np_random.randint(1,max_day[month] + 1)
         idx = (datetime(year,month,day) - datetime(2012,1,1)).days
         return idx
 
@@ -512,11 +539,9 @@ class VoltageControl(MultiAgentEnv):
         try:
             base_net = pp.from_pickle(network_path)
         except KeyError as exc:
-            # Older pandapower pickle files can miss the `sgen.type` column.
-            # Newer pandapower derives `sgen.current_source` from that column
-            # during convert_format(), which breaks loading case322 on recent
-            # dependency stacks.
-            if exc.args != ('type',):
+            # Older case322 pandapower pickle files miss the `sgen.type`
+            # column required by newer pandapower convert_format().
+            if exc.args != ("type",):
                 raise
             base_net = pp.from_pickle(network_path, convert=False)
             base_net = self._patch_legacy_pandapower_net(base_net)
@@ -527,10 +552,12 @@ class VoltageControl(MultiAgentEnv):
         if not hasattr(net, "sgen") or net.sgen is None:
             return net
         sgen = net.sgen
+
         if "type" not in sgen.columns:
             sgen.loc[:, "type"] = "sgen"
         else:
             sgen.loc[:, "type"] = sgen["type"].fillna("sgen")
+
         if "current_source" not in sgen.columns:
             sgen.loc[:, "current_source"] = sgen["type"].apply(
                 lambda value: False if value == "motor" else True
@@ -628,17 +655,17 @@ class VoltageControl(MultiAgentEnv):
 
         # add uncertainty to pv data with unit truncated gaussian (only positive accepted)
         if add_noise:
-            pv += self.pv_std * np.abs(np.random.randn(*pv.shape))
+            pv += self.pv_std * np.abs(self.np_random.randn(*pv.shape))
         active_demand = copy.copy(self._get_active_demand_history()[0, :])
 
         # add uncertainty to active power of demand data with unit truncated gaussian (only positive accepted)
         if add_noise:
-            active_demand += self.active_demand_std * np.abs(np.random.randn(*active_demand.shape))
+            active_demand += self.active_demand_std * np.abs(self.np_random.randn(*active_demand.shape))
         reactive_demand = copy.copy(self._get_reactive_demand_history()[0, :])
 
         # add uncertainty to reactive power of demand data with unit truncated gaussian (only positive accepted)
         if add_noise:
-            reactive_demand += self.reactive_demand_std * np.abs(np.random.randn(*reactive_demand.shape))
+            reactive_demand += self.reactive_demand_std * np.abs(self.np_random.randn(*reactive_demand.shape))
 
         # update the record in the pandapower
         self.powergrid.sgen["p_mw"] = pv
@@ -766,11 +793,17 @@ class VoltageControl(MultiAgentEnv):
         info["q_loss"] = np.mean(q_loss)
 
         # reward function
-        ## voltage barrier function
-        if self.independ_reward:
-            v_loss = self.voltage_barrier.step(v)[self.pv_index] * self.voltage_weight
+        if self.reward_type == "eg":
+            eg_penalty = self._eg_voltage_penalty(v) * self.voltage_weight
+            if self.independ_reward:
+                v_loss = eg_penalty[self.pv_index]
+            else:
+                v_loss = np.mean(eg_penalty)
         else:
-            v_loss = np.mean(self.voltage_barrier.step(v)) * self.voltage_weight
+            if self.independ_reward:
+                v_loss = self.voltage_barrier.step(v)[self.pv_index] * self.voltage_weight
+            else:
+                v_loss = np.mean(self.voltage_barrier.step(v)) * self.voltage_weight
         ## add soft constraint for line or q
         if self.line_weight != None:
             loss = avg_line_loss * self.line_weight + v_loss
@@ -785,6 +818,28 @@ class VoltageControl(MultiAgentEnv):
         info["destroy"] = 0.0
 
         return reward, info
+
+    def _eg_voltage_penalty(self, voltage):
+        voltage = np.asarray(voltage, dtype=np.float32)
+        v_ref = 0.5 * (self.v_lower + self.v_upper)
+        penalty = np.zeros_like(voltage, dtype=np.float32)
+        above_upper = voltage > self.v_upper
+        below_lower = voltage < self.v_lower
+        inside_range = np.logical_not(np.logical_or(above_upper, below_lower))
+
+        penalty[above_upper] = self.eg_reward_alpha * np.exp(
+            self.eg_reward_beta * (voltage[above_upper] - self.v_upper)
+        )
+        penalty[below_lower] = self.eg_reward_alpha * np.exp(
+            self.eg_reward_beta * (self.v_lower - voltage[below_lower])
+        )
+        if np.any(inside_range):
+            sigma_sq = max(self.eg_reward_sigma ** 2, 1.0e-6)
+            gaussian = (1.0 / np.sqrt(2.0 * np.pi * sigma_sq)) * np.exp(
+                -((voltage[inside_range] - v_ref) ** 2) / (2.0 * sigma_sq)
+            )
+            penalty[inside_range] = -self.eg_reward_c * gaussian + self.eg_reward_d
+        return penalty
     def _get_res_bus_v(self):
         v = self.powergrid.res_bus["vm_pu"].sort_index().to_numpy(copy=True)
         return v
@@ -800,6 +855,13 @@ class VoltageControl(MultiAgentEnv):
     def _get_res_line_loss(self):
         line_loss = self.powergrid.res_line["pl_mw"].sort_index().to_numpy(copy=True)
         return line_loss
+
+    def seed(self, seed=None):
+        self.seed_value = None if seed is None else int(seed)
+        self.np_random = np.random.RandomState(self.seed_value) if self.seed_value is not None else np.random.RandomState()
+        if hasattr(self, "action_space") and hasattr(self.action_space, "seed"):
+            self.action_space.seed(self.seed_value)
+        return [self.seed_value]
 
     def _get_sgen_active(self):
         active = self.powergrid.sgen["p_mw"].to_numpy(copy=True)
@@ -871,6 +933,123 @@ class VoltageControl(MultiAgentEnv):
                     if end_index in dist_index:
                         adj[i][j]=1
             self.adj.append(adj)
+
+    def _build_physics_priors(self):
+        self.agent_topology_adj = self._build_agent_topology_adj()
+        self.bus_agent_sens, self.agent_sens_adj = self._build_agent_sensitivity()
+        self.local_bus_sens = self._build_local_bus_sensitivity()
+        self.auxiliary_agent_edges = self._build_auxiliary_agent_edges()
+
+    def _build_agent_topology_adj(self):
+        if self.args.mode != "distributed":
+            return None
+        agent_buses = self.base_powergrid.sgen["bus"].to_numpy(copy=True)
+        size = len(agent_buses)
+        topology_adj = np.zeros((size, size), dtype=np.float32)
+        for i, start_bus in enumerate(agent_buses):
+            distance = top.calc_distance_to_bus(self.base_powergrid, start_bus, weight=None)
+            for j, end_bus in enumerate(agent_buses):
+                if end_bus in distance.index:
+                    topology_adj[i, j] = 1.0 / (1.0 + float(distance.loc[end_bus]))
+        np.fill_diagonal(topology_adj, 1.0)
+        return topology_adj
+
+    def _build_agent_sensitivity(self):
+        if self.args.mode != "distributed":
+            return None, None
+        base_voltage = self.powergrid.res_bus.sort_index()["vm_pu"].to_numpy(copy=True)
+        bus_order = list(self.powergrid.res_bus.sort_index().index)
+        bus_to_position = {int(bus_id): idx for idx, bus_id in enumerate(bus_order)}
+        sensitivities = []
+        for agent_id in range(self.n_agents):
+            perturb_grid = copy.deepcopy(self.powergrid)
+            reactive_cap = np.sqrt(
+                max(self.s_max[agent_id] ** 2 - perturb_grid.sgen["p_mw"].iloc[agent_id] ** 2, 1.0e-8)
+            )
+            delta_q = max(self.sensitivity_delta, 1.0e-3 * reactive_cap)
+            q_before = float(perturb_grid.sgen["q_mvar"].iloc[agent_id])
+            q_after = np.clip(q_before + delta_q, -reactive_cap, reactive_cap)
+            actual_delta_q = q_after - q_before
+            if np.abs(actual_delta_q) < 1.0e-8:
+                actual_delta_q = np.sign(delta_q) * max(self.sensitivity_delta, 1.0e-4)
+                q_after = np.clip(q_before - actual_delta_q, -reactive_cap, reactive_cap)
+                actual_delta_q = q_after - q_before
+            if np.abs(actual_delta_q) < 1.0e-8:
+                sensitivities.append(np.zeros_like(base_voltage))
+                continue
+            perturb_grid.sgen.iat[agent_id, perturb_grid.sgen.columns.get_loc("q_mvar")] = q_after
+            try:
+                pp.runpp(perturb_grid)
+                perturb_voltage = perturb_grid.res_bus.sort_index()["vm_pu"].to_numpy(copy=True)
+                sensitivities.append((perturb_voltage - base_voltage) / actual_delta_q)
+            except ppException:
+                sensitivities.append(np.zeros_like(base_voltage))
+
+        bus_agent_sens = np.stack(sensitivities, axis=1).astype(np.float32)
+        agent_buses = self.base_powergrid.sgen["bus"].to_numpy(copy=True)
+        agent_positions = [bus_to_position[int(bus_id)] for bus_id in agent_buses]
+        agent_sens_adj = np.abs(bus_agent_sens[agent_positions, :]).astype(np.float32)
+        return bus_agent_sens, agent_sens_adj
+
+    def _build_local_bus_sensitivity(self):
+        if self.args.mode != "distributed" or self.bus_agent_sens is None:
+            return None
+        obs_bus_num = np.max(self.obs_bus_num)
+        local_bus_sens = np.zeros((self.n_agents, obs_bus_num, obs_bus_num), dtype=np.float32)
+        clusters = self._get_clusters_info()
+        bus_order = list(self.powergrid.res_bus.sort_index().index)
+        bus_to_position = {int(bus_id): idx for idx, bus_id in enumerate(bus_order)}
+        agent_names = self.base_powergrid.sgen["name"].to_numpy(copy=True)
+
+        for agent_id in range(self.n_agents):
+            zone_buses, zone, pv, q, sgen_bus, pv_flag = clusters[f"sgen{agent_id}"]
+            local_agents = np.where(agent_names == zone)[0]
+            region_positions = [bus_to_position[int(bus_id)] for bus_id in zone_buses.index]
+            if len(local_agents) > 0:
+                region_sens = np.abs(self.bus_agent_sens[region_positions][:, local_agents]).max(axis=1)
+            else:
+                region_sens = np.abs(self.bus_agent_sens[region_positions][:, agent_id])
+            region_matrix = 0.5 * (
+                region_sens[:, None] + region_sens[None, :]
+            )
+            region_size = len(region_positions)
+            local_bus_sens[agent_id, :region_size, :region_size] = region_matrix
+        return local_bus_sens
+
+    def _build_auxiliary_agent_edges(self):
+        if self.args.mode != "distributed":
+            return None
+        topology_adj = self.agent_topology_adj
+        if topology_adj is None:
+            return None
+        size = topology_adj.shape[0]
+        auxiliary_edges = np.zeros((size, size), dtype=np.float32)
+        if size <= 1:
+            return auxiliary_edges
+
+        support = topology_adj.copy()
+        np.fill_diagonal(support, 0.0)
+        connected = {0}
+        remaining = set(range(1, size))
+        while remaining:
+            best_pair = None
+            best_score = -np.inf
+            for left in connected:
+                for right in remaining:
+                    score = support[left, right]
+                    if score > best_score:
+                        best_score = score
+                        best_pair = (left, right)
+            if best_pair is None:
+                left = min(connected)
+                right = min(remaining)
+            else:
+                left, right = best_pair
+            auxiliary_edges[left, right] = 1.0
+            auxiliary_edges[right, left] = 1.0
+            connected.add(right)
+            remaining.remove(right)
+        return auxiliary_edges
 
 
     def get_constraint_mask(self):

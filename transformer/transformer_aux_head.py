@@ -29,3 +29,31 @@ class TransformerCritic(nn.Module):
         x = self.hid_activation(x)
         v = self.fc2(x)
         return v, None
+
+
+class MultiTaskAuxiliaryHead(nn.Module):
+    def __init__(self, input_shape, args):
+        super(MultiTaskAuxiliaryHead, self).__init__()
+        self.args = args
+        self.fc1 = nn.Linear(input_shape, args.hid_size)
+        if args.layernorm:
+            self.layernorm = nn.LayerNorm(args.hid_size)
+        self.heads = nn.ModuleDict(
+            {
+                "voltage_violation": nn.Linear(args.hid_size, 1),
+                "next_voltage_deviation": nn.Linear(args.hid_size, 1),
+            }
+        )
+
+        if self.args.hid_activation == 'relu':
+            self.hid_activation = nn.ReLU()
+        elif self.args.hid_activation == 'tanh':
+            self.hid_activation = nn.Tanh()
+
+    def forward(self, inputs, hidden_state):
+        x = self.fc1(inputs)
+        if self.args.layernorm:
+            x = self.layernorm(x)
+        x = self.hid_activation(x)
+        outputs = {name: head(x) for name, head in self.heads.items()}
+        return outputs, None

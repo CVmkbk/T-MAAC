@@ -6,8 +6,9 @@ import numpy as np
 from utilities.util import select_action
 from models.model import Model
 from critics.mlp_critic import MLPCritic
-from transformer.transformer_critic_ex import TransformerCritic
+from transformer.transformer_critic_ex import GraphTransformerCritic, TransformerCritic
 from transformer.transformer_encoder_adj import TransformerEncoder
+from transformer.physics_graph import PhysicsGraphBuilder
 
 class ICSTRANSMATD3(Model):
     def __init__(self, args, target_net=None):
@@ -25,6 +26,8 @@ class ICSTRANSMATD3(Model):
         self.obs_flag = th.ones(self.n_, self.obs_bus_num).to(self.device)
         self.q_index = -1
         self.v_index = 2
+        self.v_lower = getattr(args, "v_lower", 0.95)
+        self.v_upper = getattr(args, "v_upper", 1.05)
         for i in range(self.n_):
             self.obs_mask[i,args.obs_bus_num[i]:] = -np.inf
             self.obs_flag[i,args.obs_bus_num[i]:] = 0.
@@ -37,6 +40,23 @@ class ICSTRANSMATD3(Model):
             self.adj_mask[i] = 1 - th.tensor(self.region_adj[region_id])
             self.adj_mask[i] = self.adj_mask[i] - th.diag_embed(th.diag(self.adj_mask[i]))
         self.adj_mask = self.adj_mask.masked_fill(self.adj_mask == 1, -np.inf)
+        self.key_padding_mask = th.zeros(self.n_, self.obs_bus_num, self.obs_bus_num).to(self.device)
+        for i in range(self.n_):
+            self.key_padding_mask[i, :, args.obs_bus_num[i]:] = -np.inf
+        self.local_topology_bias = self._build_local_topology_bias()
+        self.local_sens_bias = self._build_local_sensitivity_bias()
+        self.use_attention_bias = bool(
+            getattr(self.args, "lambda_topo", 0.0) != 0.0
+            or (
+                getattr(self.args, "use_sens_bias", False)
+                and getattr(self.args, "lambda_sens", 0.0) != 0.0
+            )
+        )
+        self.local_attn_bias = th.zeros_like(self.local_topology_bias)
+        if self.local_topology_bias is not None:
+            self.local_attn_bias = self.local_attn_bias + getattr(self.args, "lambda_topo", 0.0) * self.local_topology_bias
+        if self.local_sens_bias is not None and getattr(self.args, "use_sens_bias", False):
+            self.local_attn_bias = self.local_attn_bias + getattr(self.args, "lambda_sens", 0.0) * self.local_sens_bias
         self.encoder = TransformerEncoder(self.obs_bus_num, self.obs_bus_dim + self.region_num, args)
 
         # for transformer encoder pretrained, not useful
@@ -66,14 +86,15 @@ class ICSTRANSMATD3(Model):
     def construct_value_net(self):
         # (transformer encoder / raw obs) + transformer critic
         if self.args.critic_type == "transformer":
+            critic_cls = GraphTransformerCritic if getattr(self.args, "use_physics_graph", False) else TransformerCritic
             if self.args.critic_encoder:
                 input_shape = self.args.hid_size + self.act_dim + 1
                 output_shape = 1
-                self.value_dicts = nn.ModuleList( [ TransformerCritic(input_shape, self.args) ] )
+                self.value_dicts = nn.ModuleList( [ critic_cls(input_shape, self.args) ] )
             else:
                 input_shape = self.obs_dim + self.act_dim + 1
                 output_shape = 1
-                self.value_dicts = nn.ModuleList( [ TransformerCritic(input_shape, self.args) ] )
+                self.value_dicts = nn.ModuleList( [ critic_cls(input_shape, self.args) ] )
         elif self.args.critic_type == "mlp":
             input_shape = ( self.obs_dim + self.act_dim ) * self.n_ + 1
             output_shape = 1
@@ -85,8 +106,12 @@ class ICSTRANSMATD3(Model):
         if self.args.auxiliary:
             input_shape = self.args.hid_size
             output_shape = 1
-            from transformer.transformer_aux_head import TransformerCritic as MLPHead
-            self.auxiliary_dicts = nn.ModuleList( [ MLPHead(input_shape, output_shape, self.args, self.args.use_date) ] )
+            if getattr(self.args, "use_physics_aux", False):
+                from transformer.transformer_aux_head import MultiTaskAuxiliaryHead
+                self.auxiliary_dicts = nn.ModuleList([MultiTaskAuxiliaryHead(input_shape, self.args)])
+            else:
+                from transformer.transformer_aux_head import TransformerCritic as MLPHead
+                self.auxiliary_dicts = nn.ModuleList( [ MLPHead(input_shape, output_shape, self.args, self.args.use_date) ] )
 
     def construct_model(self):
         self.construct_value_net()
@@ -109,16 +134,54 @@ class ICSTRANSMATD3(Model):
                 update_params = (1 - self.args.target_lr) * param + self.args.target_lr * self.encoder.state_dict()[name]
                 self.target_net.encoder.state_dict()[name].copy_(update_params)
 
+    def _build_local_topology_bias(self):
+        topology_bias = th.zeros(self.n_, self.obs_bus_num, self.obs_bus_num).to(self.device)
+        for i in range(self.n_):
+            region_id = self.agent2region[i]
+            region_adj = PhysicsGraphBuilder.normalize_matrix(self.region_adj[region_id], zero_diagonal=True)
+            if region_adj is None:
+                continue
+            topology_bias[i] = th.tensor(region_adj, dtype=th.float32).to(self.device)
+        return topology_bias
+
+    def _build_local_sensitivity_bias(self):
+        local_bus_sens = getattr(self.args, "local_bus_sens", None)
+        if local_bus_sens is None:
+            return th.zeros(self.n_, self.obs_bus_num, self.obs_bus_num).to(self.device)
+        local_bus_sens = np.asarray(local_bus_sens, dtype=np.float32)
+        if local_bus_sens.ndim == 2:
+            local_bus_sens = local_bus_sens[None, :, :]
+        sens_bias = th.zeros(self.n_, self.obs_bus_num, self.obs_bus_num).to(self.device)
+        for i in range(min(self.n_, local_bus_sens.shape[0])):
+            local_sens = PhysicsGraphBuilder.normalize_matrix(local_bus_sens[i], zero_diagonal=True)
+            if local_sens is None:
+                continue
+            sens_bias[i] = th.tensor(local_sens, dtype=th.float32).to(self.device)
+        return sens_bias
+
     def encode(self, raw_obs):
         batch_size = raw_obs.size(0)
         obs = raw_obs.view(batch_size*self.n_, self.obs_bus_num, self.obs_bus_dim).contiguous() # (b*n, self.obs_bus_num, self.obs_bus_dim)
         zone_id = F.one_hot(th.tensor(self.agent2region)).to(self.device).float()
         zone_id = zone_id[None,:,None,:].contiguous().repeat(batch_size, 1, self.obs_bus_num, 1).view(batch_size*self.n_, self.obs_bus_num, self.region_num)
-        mask = self.adj_mask[None,:,:,:].repeat(batch_size,1,1,1).view(batch_size*self.n_, self.obs_bus_num, self.obs_bus_num).contiguous()
+        if self.use_attention_bias:
+            mask = self.key_padding_mask[None,:,:,:].repeat(batch_size,1,1,1).view(batch_size*self.n_, self.obs_bus_num, self.obs_bus_num).contiguous()
+            attn_bias = self.local_attn_bias[None,:,:,:].repeat(batch_size,1,1,1).view(batch_size*self.n_, self.obs_bus_num, self.obs_bus_num).contiguous()
+        else:
+            mask = self.adj_mask[None,:,:,:].repeat(batch_size,1,1,1).view(batch_size*self.n_, self.obs_bus_num, self.obs_bus_num).contiguous()
+            attn_bias = None
         final_mask = self.obs_mask[None,:,None,:].repeat(batch_size,1,1,1).view(batch_size*self.n_,1,-1).contiguous() # (b*n, 1, obs_bus_num)
         agent_index = th.tensor(self.agent_index_in_obs)[None,:,None].repeat(batch_size, 1, 1).view(batch_size*self.n_, 1).contiguous().to(self.device)
         obs = th.cat((obs,zone_id),dim=-1)
-        emb_agent_glimpsed, _, emb = self.encoder(obs, None, agent_index, mask, final_mask)
+        emb_agent_glimpsed, _, emb = self.encoder(
+            obs,
+            None,
+            agent_index,
+            mask,
+            final_mask,
+            attn_bias=attn_bias,
+            final_attn_bias=attn_bias,
+        )
         flag_mask = self.obs_flag[None,:,:, None].repeat(batch_size,1,1,1).view(batch_size*self.n_,self.obs_bus_num,1).contiguous() # (b*n, num, 1)
         mean_emb = (emb * flag_mask).sum(dim=1) / flag_mask.sum(dim=1)
         return emb_agent_glimpsed, _, mean_emb
@@ -272,9 +335,28 @@ class ICSTRANSMATD3(Model):
         obs = state.view(batch_size, self.n_, self.obs_bus_num, self.obs_bus_dim).contiguous() # (b*n, self.obs_bus_num, self.obs_bus_dim)
         with th.no_grad():
             label = self._cal_out_of_control(obs.view(batch_size*self.n_, self.obs_bus_num, self.obs_bus_dim))
+            next_label = self._cal_next_voltage_deviation(
+                next_state.view(batch_size*self.n_, self.obs_bus_num, self.obs_bus_dim)
+            )
         enc_obs, _, _ = self.encode(obs)
-        pred, _ = self.auxiliary_dicts[0](enc_obs, None)
-        loss = nn.MSELoss()(pred, label)
+        if getattr(self.args, "use_physics_aux", False):
+            pred, _ = self.auxiliary_dicts[0](enc_obs, None)
+            voltage_loss = nn.MSELoss()(pred["voltage_violation"], label)
+            physics_loss = nn.MSELoss()(pred["next_voltage_deviation"], next_label)
+            self.auxiliary_loss_stat = {
+                "mean_train_auxiliary_voltage_loss": voltage_loss.detach().item(),
+                "mean_train_auxiliary_physics_loss": physics_loss.detach().item(),
+            }
+            loss = (
+                getattr(self.args, "auxiliary_main_weight", 1.0) * voltage_loss
+                + getattr(self.args, "auxiliary_physics_weight", 0.2) * physics_loss
+            )
+        else:
+            pred, _ = self.auxiliary_dicts[0](enc_obs, None)
+            loss = nn.MSELoss()(pred, label)
+            self.auxiliary_loss_stat = {
+                "mean_train_auxiliary_voltage_loss": loss.detach().item(),
+            }
         return loss
 
     def _cal_out_of_control(self, obs):
@@ -284,3 +366,11 @@ class ICSTRANSMATD3(Model):
         out_of_control = th.logical_or(v<0.95,v>1.05).float()
         percentage_out_of_control = (out_of_control * mask).sum(dim=1, keepdim=True) / mask.sum(dim=1, keepdim=True)
         return percentage_out_of_control
+
+    def _cal_next_voltage_deviation(self, next_obs):
+        batch_size = next_obs.shape[0] // self.n_
+        mask = self.obs_flag[None, :, :].repeat(batch_size, 1, 1).view(batch_size*self.n_, -1)
+        v_ref = 0.5 * (self.v_lower + self.v_upper)
+        voltage_deviation = th.abs(next_obs[:, :, self.v_index] - v_ref)
+        mean_voltage_deviation = (voltage_deviation * mask).sum(dim=1, keepdim=True) / mask.sum(dim=1, keepdim=True)
+        return mean_voltage_deviation
